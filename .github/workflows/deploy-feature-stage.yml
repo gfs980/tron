@@ -1,0 +1,142 @@
+name: 🎯 Deploy Feature Branch to Stage (client)
+
+# Этот workflow позволяет вручную деплоить любую feature-* ветку на staging сервер
+# Каждый новый деплой полностью заменяет предыдущий код на сервере
+on:
+  workflow_dispatch:
+    inputs:
+      feature_branch:
+        description: '🌿 Feature branch name (must start with "feature-")'
+        required: true
+        type: string
+        default: "feature-"
+
+jobs:
+  # ШАГ 1: Валидация имени ветки
+  validate-branch:
+    name: ✅ Validate Branch Name
+    runs-on: ubuntu-latest
+    outputs:
+      is_valid: ${{ steps.check.outputs.is_valid }}
+      branch_name: ${{ steps.check.outputs.branch_name }}
+
+    steps:
+      - name: 🔍 Проверка формата имени ветки
+        id: check
+        run: |
+          BRANCH="${{ github.event.inputs.feature_branch }}"
+          echo "Checking branch: $BRANCH"
+
+          # Проверяем что ветка начинается с "feature-"
+          if [[ "$BRANCH" =~ ^feature- ]]; then
+            echo "✅ Valid feature branch name"
+            echo "is_valid=true" >> $GITHUB_OUTPUT
+            echo "branch_name=$BRANCH" >> $GITHUB_OUTPUT
+          else
+            echo "❌ ERROR: Branch must start with 'feature-'"
+            echo "❌ Provided: $BRANCH"
+            echo "is_valid=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+  # ШАГ 2: Билд и деплой выбранной feature ветки
+  build-and-deploy:
+    name: 🚀 Build and Deploy
+    needs: validate-branch
+    runs-on: ubuntu-latest
+    environment: STAGE
+
+    steps:
+      # ШАГ 2.1: Checkout выбранной feature ветки
+      - name: 📥 Checkout feature branch
+        uses: actions/checkout@v3
+        with:
+          ref: ${{ needs.validate-branch.outputs.branch_name }}
+
+      # ШАГ 2.2: Установка Node.js
+      - name: 🔧 Установка Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: 22
+
+      # ШАГ 2.3: Установка npm зависимостей
+      - name: 📦 Установка зависимостей
+        run: npm ci
+
+      # ШАГ 2.4: Сборка проекта
+      - name: 🏗️ Сборка проекта
+        run: npm run build
+
+      # ШАГ 2.5: Подготовка SSH ключа для подключения к серверу
+      - name: 🛠️ Создание SSH ключа из секрета
+        run: |
+          echo "${{ secrets.SSH_KEY }}" > id_ed25519
+          chmod 600 id_ed25519
+
+      # ШАГ 2.6: Загрузка собранных файлов во временную директорию на сервере
+      # Используем .deploy_tmp для атомарного обновления
+      - name: 📤 Загрузка dist/ в .deploy_tmp/ через rsync
+        run: |
+          echo "🔄 Uploading build from branch: ${{ needs.validate-branch.outputs.branch_name }}"
+          rsync -avz --delete -e "ssh -i id_ed25519 -o StrictHostKeyChecking=no" \
+            dist/ \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:/opt/b4w/frontend/.deploy_tmp/
+
+      # ШАГ 2.7: Атомарная замена: удаляем старый newDesign и заменяем на новый
+      # Это гарантирует что каждый новый feature деплой полностью перезаписывает предыдущий
+      - name: 🔁 Атомарная замена newDesign ← .deploy_tmp
+        run: |
+          echo "♻️ Replacing previous deployment with ${{ needs.validate-branch.outputs.branch_name }}"
+          ssh -i id_ed25519 -o StrictHostKeyChecking=no \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} \
+            'rm -rf /opt/b4w/frontend/newDesign && mv /opt/b4w/frontend/.deploy_tmp /opt/b4w/frontend/newDesign'
+
+      # ШАГ 2.8: Очистка временного SSH ключа
+      - name: 🧹 Удаление временного ключа
+        run: rm -f id_ed25519
+
+      # ШАГ 2.9: Создание summary с информацией о деплое
+      - name: 📋 Создание deployment summary
+        run: |
+          echo "## 🎉 Feature Branch Deployed Successfully!" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Branch** | \`${{ needs.validate-branch.outputs.branch_name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Commit** | \`${{ github.sha }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Environment** | 🟡 STAGE |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Server Path** | \`/opt/b4w/frontend/newDesign\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "⚠️ **Note**: This deployment has overwritten any previous feature branch deployment on staging." >> $GITHUB_STEP_SUMMARY
+
+      # ШАГ 2.10 (опционально): Комментарий в PR если он открыт для этой ветки
+      - name: 💬 Комментарий в связанный PR (если есть)
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const branch = '${{ needs.validate-branch.outputs.branch_name }}';
+
+            // Ищем открытые PR для этой ветки
+            const { data: prs } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              head: `${context.repo.owner}:${branch}`,
+              state: 'open'
+            });
+
+            // Если PR найден, добавляем комментарий
+            if (prs.length > 0) {
+              const pr = prs[0];
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body: `## 🚀 Deployed to Staging!\n\n` +
+                      `**Branch**: \`${branch}\`\n` +
+                      `**Commit**: \`${context.sha}\`\n` +
+                      `**Environment**: 🟡 STAGE\n\n` +
+                      `✅ Your feature is now live on the staging server.\n\n` +
+                      `⚠️ Note: This deployment replaces any previous feature deployment.`
+              });
+            }

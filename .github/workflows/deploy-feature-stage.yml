@@ -1,5 +1,6 @@
 name: 🎯 Deploy Feature Branch to Stage (client)
 
+# 
 # Этот workflow позволяет вручную деплоить любую feature-* ветку на staging сервер
 # Каждый новый деплой полностью заменяет предыдущий код на сервере
 on:
